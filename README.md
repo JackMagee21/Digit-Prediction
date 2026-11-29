@@ -8,6 +8,7 @@
 ![Pillow](https://img.shields.io/badge/Pillow-image%20processing-informational)
 ![Tkinter](https://img.shields.io/badge/Tkinter-GUI-informational)
 ![MNIST](https://img.shields.io/badge/Dataset-MNIST-lightgrey)
+![License: MIT](https://img.shields.io/badge/License-MIT-green)
 
 Draw a digit (0–9) with your mouse and a neural network trained on MNIST guesses it live, while you draw. Next to the canvas you can watch the network think: its 128 hidden neurons light up as they fire, and lines show which ones are voting for the current guess.
 
@@ -73,3 +74,7 @@ requirements.txt  Python dependencies
 ## Built with
 
 TensorFlow / Keras, NumPy, Pillow, SciPy and Tkinter.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
