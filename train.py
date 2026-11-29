@@ -21,4 +21,11 @@ model = tf.keras.Sequential([
     tf.keras.layers.Dense(10, activation="softmax"),
 ])
 
-ß
+model.compile(
+    optimizer="adam", # Method for adjusting the weights adam is a relaible default
+    loss="sparse_categorical_crossentropy", # How "wrong" each guess is. "Sparse" means your labels are plain numbers like 5, not lists
+    metrics=["accuracy"], # Reports the percentage of correct guesses as it trains
+)
+
+# model.summary()
+
