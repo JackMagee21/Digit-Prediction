@@ -29,3 +29,10 @@ model.compile(
 
 # model.summary()
 
+# traing it on the images, epochs = telling it how many times to go through the data set, 
+# validation_split = tells Keras then holds back 10% of the training images (6,000) and checks accuracy on them after each epoch
+model.fit(x_train, y_train, epochs=5, validation_split=0.1)
+
+test_loss, test_acc= model.evaluate(x_test, y_test)
+
+model.save("models/digit_model.keras")
