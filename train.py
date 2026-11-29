@@ -1,0 +1,24 @@
+import tensorflow as tf
+
+(x_train, y_train), (x_test, y_test) = tf.keras.datasets.mnist.load_data()
+
+x_train = x_train / 255.0
+x_test = x_test / 255.0
+
+# Debug to check if x data is between 0.0 and 1.0 and not 1.0 and 255.0
+print(x_train.min(), x_train.max())
+print(x_test.min(), x_test.max())
+
+model = tf.keras.Sequential([
+    # Telling the model, the size of each image
+    tf.keras.Input(shape=(28, 28)),
+    # Turns the 28 x 28 grid into one long line of numbers
+    tf.keras.layers.Flatten(),
+
+    # 128 neurons for learning: strokes, curves, patterns
+    tf.keras.layers.Dense(128, activation="relu"),
+    # 10 for each number, softmax turns there score into a probability that add to 100%
+    tf.keras.layers.Dense(10, activation="softmax"),
+])
+
+ß
