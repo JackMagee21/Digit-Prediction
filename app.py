@@ -12,13 +12,20 @@ BRUSH_RADIUS = 9
 MODEL_PATH = Path(__file__).parent / "models" / "digit_model.keras"
 LIVE_UPDATE_MS = 50  # while drawing, re-guess at most this often (about 20 times a second)
 
+# Network view layout, in pixels: input thumbnail, 8x16 grid of hidden neurons, column of outputs
+NET_W, NET_H = 500, 310
+THUMB, THUMB_X, THUMB_Y = 84, 12, 120
+HID_COLS, HID_ROWS, HID_GAP = 8, 16, 13
+HID_X, HID_Y = 200, 58
+OUT_X, OUT_Y, OUT_GAP = 430, 60, 21.5
+
 # Colours for the dark theme
 BG = "#16181d"
 PANEL = "#1f2229"
 TEXT = "#e8eaed"
 MUTED = "#8b919c"
 ACCENT = "#4f8cff"
-BAR_BG = "#2a2e37"
+NODE_OFF = "#2f3440"
 BUTTON = "#2d323c"
 BUTTON_HOVER = "#3a404c"
 
@@ -27,8 +34,9 @@ BUTTON_HOVER = "#3a404c"
 image = Image.new("L", (CANVAS_SIZE, CANVAS_SIZE), 0)
 draw = ImageDraw.Draw(image)
 
-strokes = []        # every stroke is a list of (x, y) points, kept so Undo can redraw
+last_point = None   # where the mouse was last, so strokes join up into lines
 model = None        # filled in by the background loader
+weights = None      # (W1, b1, W2, b2) read from the model, used to show the neurons firing
 pending_job = None  # the scheduled live prediction, if there is one
 
 
@@ -64,54 +72,33 @@ def draw_segment(x0, y0, x1, y1):
 
 
 def start_stroke(event):
-    strokes.append([(event.x, event.y)])
+    global last_point
+    last_point = (event.x, event.y)
     draw_segment(event.x, event.y, event.x, event.y)
-    if live_var.get():
-        throttle_predict()
+    throttle_predict()
 
 
 def paint(event):
-    if not strokes:
+    global last_point
+    if last_point is None:
         return
-    x0, y0 = strokes[-1][-1]
-    strokes[-1].append((event.x, event.y))
-    draw_segment(x0, y0, event.x, event.y)
-    if live_var.get():
-        throttle_predict()
+    draw_segment(*last_point, event.x, event.y)
+    last_point = (event.x, event.y)
+    throttle_predict()
 
 
 def end_stroke(event):
-    if live_var.get():
-        cancel_pending()
-        predict()  # one final guess with the finished stroke
-
-
-def redraw():
-    canvas.delete("all")
-    draw.rectangle([0, 0, CANVAS_SIZE, CANVAS_SIZE], fill=0)
-    for stroke in strokes:
-        prev = stroke[0]
-        for point in stroke:
-            draw_segment(*prev, *point)
-            prev = point
+    global last_point
+    last_point = None
+    cancel_pending()
+    predict()  # one final guess with the finished stroke
 
 
 def clear(event=None):
     cancel_pending()
-    strokes.clear()
-    redraw()
+    canvas.delete("all")
+    draw.rectangle([0, 0, CANVAS_SIZE, CANVAS_SIZE], fill=0)
     reset_results()
-
-
-def undo(event=None):
-    if not strokes:
-        return
-    strokes.pop()
-    redraw()
-    if strokes:
-        predict()
-    else:
-        reset_results()
 
 
 # 5. PREDICTING
@@ -130,7 +117,7 @@ def throttle_predict():
         pending_job = root.after(LIVE_UPDATE_MS, predict)
 
 
-def predict(event=None):
+def predict():
     global pending_job
     pending_job = None
 
@@ -138,9 +125,6 @@ def predict(event=None):
     if pixels is None:
         reset_results()
         return
-
-    show_preview(pixels)
-
     if model is None:
         status_label.config(text="Model is still loading…")
         return
@@ -148,39 +132,92 @@ def predict(event=None):
     probs = model(pixels[np.newaxis, ...], training=False).numpy()[0]
     digit = int(np.argmax(probs))
     digit_label.config(text=str(digit), fg=TEXT)
-    confidence_label.config(text=f"{probs[digit] * 100:.1f}% confident")
-    show_bars(probs)
-
-
-# 6. RESULT DISPLAYS
-def show_preview(pixels):
-    small = Image.fromarray((pixels * 255).astype(np.uint8))
-    big = small.resize((PREVIEW_SIZE, PREVIEW_SIZE), Image.NEAREST)
-    preview_label.photo = ImageTk.PhotoImage(big)  # keep a reference or Tk drops it
-    preview_label.config(image=preview_label.photo)
-
-
-def show_bars(probs):
-    bars.delete("all")
-    top = int(np.argmax(probs)) if probs is not None else -1
-    for i in range(10):
-        y = i * BAR_ROW + 4
-        p = 0.0 if probs is None else float(probs[i])
-        colour = ACCENT if i == top else "#5b6170"
-        bars.create_text(10, y + BAR_H / 2, text=str(i), fill=TEXT if i == top else MUTED,
-                         font=("Helvetica", 12, "bold"))
-        bars.create_rectangle(26, y, 26 + BAR_W, y + BAR_H, fill=BAR_BG, width=0)
-        if p > 0:
-            bars.create_rectangle(26, y, 26 + max(2, BAR_W * p), y + BAR_H, fill=colour, width=0)
-        bars.create_text(26 + BAR_W + 8, y + BAR_H / 2, text=f"{p * 100:4.1f}%", anchor="w",
-                         fill=TEXT if i == top else MUTED, font=("Menlo", 10))
+    confidence_label.config(text=f"{probs[digit] * 100:.1f}% sure")
+    show_network(pixels, probs)
 
 
 def reset_results():
     digit_label.config(text="?", fg=MUTED)
     confidence_label.config(text="Draw a digit")
-    preview_label.config(image=blank_preview)
-    show_bars(None)
+    show_network(None, None)
+
+
+# 6. THE NETWORK VIEW: watch the neurons fire while you draw
+# Tk has no transparency, so "faint" is done by mixing a colour towards the background.
+def mix(c1, c2, t):
+    t = max(0.0, min(1.0, t))
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def glow(t):
+    """0 = off, 0.6 = blue, 1 = white hot."""
+    if t < 0.6:
+        return mix(NODE_OFF, ACCENT, t / 0.6)
+    return mix(ACCENT, "#ffffff", (t - 0.6) / 0.4)
+
+
+def hidden_xy(i):
+    return HID_X + (i % HID_COLS) * HID_GAP, HID_Y + (i // HID_COLS) * HID_GAP
+
+
+def output_xy(d):
+    return OUT_X, OUT_Y + d * OUT_GAP
+
+
+def show_network(pixels, probs):
+    net.delete("edge")
+
+    if pixels is None or weights is None:
+        net.itemconfig(net_input, image=blank_thumb)
+        for dot in hidden_dots:
+            net.itemconfig(dot, fill=NODE_OFF)
+        for d in range(10):
+            net.itemconfig(out_dots[d], fill=NODE_OFF, outline=NODE_OFF)
+            net.itemconfig(out_texts[d], fill=MUTED)
+            net.itemconfig(out_probs[d], text="", fill=MUTED)
+        return
+
+    W1, b1, W2, b2 = weights
+    # The same sum every hidden neuron does inside the model: weights × pixels + bias, then ReLU
+    hidden = np.maximum(0, pixels.reshape(-1) @ W1 + b1)
+    strength = hidden / hidden.max() if hidden.max() > 0 else hidden
+    top = int(np.argmax(probs))
+
+    # Input thumbnail: the 28x28 image the model is actually given
+    thumb = Image.fromarray((pixels * 255).astype(np.uint8)).resize((THUMB, THUMB), Image.NEAREST)
+    net.thumb = ImageTk.PhotoImage(thumb)  # keep a reference or Tk drops it
+    net.itemconfig(net_input, image=net.thumb)
+
+    # Pixels -> hidden: a line into every neuron that is firing strongly
+    for i in np.flatnonzero(strength > 0.35):
+        x, y = hidden_xy(i)
+        src_y = THUMB_Y + THUMB * ((i // HID_COLS) + 0.5) / HID_ROWS
+        net.create_line(THUMB_X + THUMB, src_y, x, y, fill=mix(PANEL, ACCENT, strength[i] * 0.45),
+                        tags="edge")
+
+    # Hidden -> output: how much each firing neuron pushes each digit up (activation × weight)
+    votes = hidden[:, None] * W2
+    vmax = votes.max()
+    if vmax > 0:
+        strong = np.argwhere(votes > 0.15 * vmax)
+        strong = strong[np.argsort(votes[strong[:, 0], strong[:, 1]])]  # weakest first, strongest on top
+        for h, d in strong:
+            v = votes[h, d] / vmax
+            x0, y0 = hidden_xy(h)
+            x1, y1 = output_xy(d)
+            colour = mix(PANEL, ACCENT if d == top else "#9aa3b5", v * (0.9 if d == top else 0.5))
+            net.create_line(x0, y0, x1, y1, fill=colour, width=1 + 2 * v if d == top else 1, tags="edge")
+    net.tag_lower("edge")
+
+    for i, dot in enumerate(hidden_dots):
+        net.itemconfig(dot, fill=glow(strength[i]))
+    for d in range(10):
+        p = float(probs[d])
+        net.itemconfig(out_dots[d], fill=glow(p), outline="#ffffff" if d == top else NODE_OFF)
+        net.itemconfig(out_texts[d], fill="#ffffff" if p > 0.3 else TEXT if p > 0.05 else MUTED)
+        net.itemconfig(out_probs[d], text=f"{p * 100:.0f}%", fill=TEXT if d == top else MUTED)
 
 
 # 7. LOAD THE MODEL WITHOUT FREEZING THE WINDOW
@@ -197,110 +234,100 @@ def load_model():
         load_result["error"] = e
 
 
+def load_weights():
+    """Read (never change) the two Dense layers' numbers so the network view can show them."""
+    global weights
+    try:
+        dense = [layer for layer in model.layers if len(layer.get_weights()) == 2]
+        W1, b1 = dense[0].get_weights()
+        W2, b2 = dense[1].get_weights()
+        if W1.shape == (784, 128) and W2.shape == (128, 10):
+            weights = (W1, b1, W2, b2)
+    except Exception:
+        weights = None  # the network view just stays dark
+
+
 def check_model_loaded():
     global model
     if "error" in load_result:
         status_label.config(text=f"Could not load model: {load_result['error']}", fg="#ff6b6b")
     elif "model" in load_result:
         model = load_result["model"]
-        status_label.config(text="Model ready  ·  Enter = predict  ·  Esc = clear  ·  Ctrl/⌘+Z = undo")
-        if strokes:
-            predict()
+        load_weights()
+        status_label.config(text="Model ready  ·  Esc = clear")
+        predict()  # catch up on anything drawn while loading
     else:
         root.after(100, check_model_loaded)
 
 
-# 8. A FLAT BUTTON (tk.Button ignores colours on macOS, so build one from a Label)
-def make_button(parent, text, command):
-    b = tk.Label(parent, text=text, bg=BUTTON, fg=TEXT, padx=16, pady=8,
-                 font=("Helvetica", 12, "bold"), cursor="hand2")
-    b.bind("<Button-1>", lambda e: command())
-    b.bind("<Enter>", lambda e: b.config(bg=BUTTON_HOVER))
-    b.bind("<Leave>", lambda e: b.config(bg=BUTTON))
-    return b
-
-
-# 9. WINDOW AND WIDGETS
+# 8. WINDOW AND WIDGETS
 root = tk.Tk()
 root.title("Digit Recognizer")
 root.configure(bg=BG, padx=20, pady=20)
 root.resizable(False, False)
 
-title = tk.Label(root, text="Digit Recognizer", bg=BG, fg=TEXT, font=("Helvetica", 20, "bold"))
-title.grid(row=0, column=0, columnspan=2, sticky="w")
-subtitle = tk.Label(root, text="Draw a single digit (0–9) in the box", bg=BG, fg=MUTED,
-                    font=("Helvetica", 12))
-subtitle.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 14))
-
-# Left side: the drawing area and controls
+# Left: the drawing area and the Clear button
 left = tk.Frame(root, bg=BG)
-left.grid(row=2, column=0, sticky="n")
+left.grid(row=0, column=0, sticky="n")
 
 canvas = tk.Canvas(left, width=CANVAS_SIZE, height=CANVAS_SIZE, bg="black",
-                   highlightthickness=2, highlightbackground=BAR_BG, cursor="crosshair")
+                   highlightthickness=2, highlightbackground=NODE_OFF, cursor="crosshair")
 canvas.pack()
 
-controls = tk.Frame(left, bg=BG)
-controls.pack(fill="x", pady=(12, 0))
-make_button(controls, "Clear", clear).pack(side="left")
-make_button(controls, "Undo", undo).pack(side="left", padx=8)
-predict_button = make_button(controls, "Predict", predict)
-predict_button.config(bg=ACCENT)
-predict_button.bind("<Enter>", lambda e: predict_button.config(bg="#6a9dff"))
-predict_button.bind("<Leave>", lambda e: predict_button.config(bg=ACCENT))
-predict_button.pack(side="right")
+# tk.Button ignores colours on macOS, so the button is a Label that acts like one
+clear_button = tk.Label(left, text="Clear", bg=BUTTON, fg=TEXT, pady=8,
+                        font=("Helvetica", 12, "bold"), cursor="hand2")
+clear_button.bind("<Button-1>", clear)
+clear_button.bind("<Enter>", lambda e: clear_button.config(bg=BUTTON_HOVER))
+clear_button.bind("<Leave>", lambda e: clear_button.config(bg=BUTTON))
+clear_button.pack(fill="x", pady=(12, 0))
 
-live_var = tk.BooleanVar(value=True)
-live_check = tk.Checkbutton(left, text="Live prediction", variable=live_var, bg=BG, fg=MUTED,
-                            selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
-                            highlightthickness=0, font=("Helvetica", 11))
-live_check.pack(anchor="w", pady=(8, 0))
+# Right: the neurons, then what it thinks the digit is
+panel = tk.Frame(root, bg=PANEL, padx=8, pady=8)
+panel.grid(row=0, column=1, sticky="n", padx=(20, 0))
 
-# Right side: the answer, the probabilities and what the model sees
-right = tk.Frame(root, bg=PANEL, padx=16, pady=14)
-right.grid(row=2, column=1, sticky="n", padx=(20, 0))
+net = tk.Canvas(panel, width=NET_W, height=NET_H, bg=PANEL, highlightthickness=0)
+net.pack(side="left")
 
-top_row = tk.Frame(right, bg=PANEL)
-top_row.pack(fill="x")
+label_font = ("Helvetica", 10, "bold")
+net.create_text(THUMB_X, 22, text="INPUT", anchor="w", fill=MUTED, font=label_font)
+net.create_text(HID_X - 6, 22, text="128 NEURONS", anchor="w", fill=MUTED, font=label_font)
+net.create_text(OUT_X - 10, 22, text="OUTPUT", anchor="w", fill=MUTED, font=label_font)
+net.create_text(THUMB_X, NET_H - 12, anchor="w", fill=MUTED, font=("Helvetica", 10),
+                text="Brighter = firing harder.  Blue lines = voting for the guess.")
 
-answer = tk.Frame(top_row, bg=PANEL)
-answer.pack(side="left", anchor="n")
-tk.Label(answer, text="PREDICTION", bg=PANEL, fg=MUTED, font=("Helvetica", 10, "bold")).pack(anchor="w")
-digit_label = tk.Label(answer, text="?", bg=PANEL, fg=MUTED, font=("Helvetica", 64, "bold"))
-digit_label.pack(anchor="w")
+blank_thumb = ImageTk.PhotoImage(Image.new("L", (THUMB, THUMB), 0))
+net_input = net.create_image(THUMB_X, THUMB_Y, image=blank_thumb, anchor="nw")
+hidden_dots = []
+for i in range(128):
+    x, y = hidden_xy(i)
+    hidden_dots.append(net.create_oval(x - 4.5, y - 4.5, x + 4.5, y + 4.5, fill=NODE_OFF, width=0))
+out_dots, out_texts, out_probs = [], [], []
+for d in range(10):
+    x, y = output_xy(d)
+    out_dots.append(net.create_oval(x - 9, y - 9, x + 9, y + 9, fill=NODE_OFF, outline=NODE_OFF, width=1.5))
+    out_texts.append(net.create_text(x, y, text=str(d), fill=MUTED, font=("Helvetica", 10, "bold")))
+    out_probs.append(net.create_text(x + 18, y, text="", anchor="w", fill=MUTED, font=("Menlo", 10)))
+
+answer = tk.Frame(panel, bg=PANEL, width=130)
+answer.pack(side="left", fill="y", padx=(8, 8))
+answer.pack_propagate(False)
+tk.Label(answer, text="IT THINKS", bg=PANEL, fg=MUTED, font=label_font).pack(pady=(90, 0))
+digit_label = tk.Label(answer, text="?", bg=PANEL, fg=MUTED, font=("Helvetica", 80, "bold"))
+digit_label.pack()
 confidence_label = tk.Label(answer, text="Draw a digit", bg=PANEL, fg=MUTED, font=("Helvetica", 12))
-confidence_label.pack(anchor="w")
-
-PREVIEW_SIZE = 112  # 28 x 4
-seen = tk.Frame(top_row, bg=PANEL)
-seen.pack(side="right", anchor="n", padx=(24, 0))
-tk.Label(seen, text="MODEL SEES (28×28)", bg=PANEL, fg=MUTED, font=("Helvetica", 10, "bold")).pack(anchor="w")
-blank_preview = ImageTk.PhotoImage(Image.new("L", (PREVIEW_SIZE, PREVIEW_SIZE), 0))
-preview_label = tk.Label(seen, image=blank_preview, bg="black", bd=0)
-preview_label.pack(anchor="w", pady=(6, 0))
-
-tk.Label(right, text="PROBABILITIES", bg=PANEL, fg=MUTED,
-         font=("Helvetica", 10, "bold")).pack(anchor="w", pady=(16, 4))
-BAR_W, BAR_H, BAR_ROW = 200, 14, 22
-bars = tk.Canvas(right, width=26 + BAR_W + 60, height=BAR_ROW * 10 + 4, bg=PANEL, highlightthickness=0)
-bars.pack(anchor="w")
+confidence_label.pack()
 
 status_label = tk.Label(root, text="Loading model…", bg=BG, fg=MUTED, font=("Helvetica", 11))
-status_label.grid(row=3, column=0, columnspan=2, sticky="w", pady=(14, 0))
+status_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
-# 10. CONNECT THE MOUSE AND KEYBOARD
+# 9. CONNECT THE MOUSE AND KEYBOARD
 canvas.bind("<ButtonPress-1>", start_stroke)
 canvas.bind("<B1-Motion>", paint)
 canvas.bind("<ButtonRelease-1>", end_stroke)
-root.bind("<Return>", predict)
 root.bind("<Escape>", clear)
-root.bind("<Control-z>", undo)
-try:
-    root.bind("<Command-z>", undo)  # macOS only
-except tk.TclError:
-    pass
 
-# 11. START THE APP
+# 10. START THE APP
 reset_results()
 threading.Thread(target=load_model, daemon=True).start()
 check_model_loaded()
